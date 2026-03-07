@@ -1,0 +1,15 @@
+stages:
+  ingest:
+    cmd: python src/A/Data_collect.py
+    deps:
+    - src/A/Data_collect.py
+    outs:
+    - data/raw
+  processing_B:
+    cmd: python src/B/API_B.py
+    deps:
+    - data/raw
+    - src/B/API_B.py
+    - src/B/processing_B.py
+    outs:
+    - data/history

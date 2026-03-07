@@ -1,0 +1,37 @@
+schema: '2.0'
+stages:
+  ingest:
+    cmd: python src/A/Data_collect.py
+    deps:
+    - path: src/A/Data_collect.py
+      hash: md5
+      md5: 13feb301118b537d3a7bc811dafb912d
+      size: 10293
+    outs:
+    - path: data/raw
+      hash: md5
+      md5: 8e730548a5fd71137d331e8d08f50140.dir
+      size: 78271487
+      nfiles: 129
+  processing_B:
+    cmd: python src/B/API_B.py
+    deps:
+    - path: data/raw
+      hash: md5
+      md5: 8e730548a5fd71137d331e8d08f50140.dir
+      size: 78271487
+      nfiles: 129
+    - path: src/B/API_B.py
+      hash: md5
+      md5: 76359f39e4c10e74d354114e40ddfe3e
+      size: 14543
+    - path: src/B/processing_B.py
+      hash: md5
+      md5: d6f107047d4f7cf06c0ddb28d5b0e2a6
+      size: 28794
+    outs:
+    - path: data/history
+      hash: md5
+      md5: d751713988987e9331980363e24189ce.dir
+      size: 0
+      nfiles: 0
