@@ -7,6 +7,9 @@ import glob
 import logging
 from datetime import datetime, timedelta
 import time
+import uuid
+import subprocess
+
 
 
 
@@ -550,6 +553,13 @@ def update_aggregation(
     
 
 
+def atomic_parquet_write(df: pd.DataFrame, final_path: str):
+    """Écriture atomique d'un fichier Parquet."""
+    tmp_path = final_path + f".tmp.{uuid.uuid4().hex}"
+    df.to_parquet(tmp_path, index=False, compression='snappy')
+    os.replace(tmp_path, final_path)  # ATOMIQUE
+
+
 
 
 
@@ -603,8 +613,8 @@ def update_stations_history(
             final_df = new_data.sort_values('interval')
             created_count += 1
             
-        # Sauvegarde (Snappy est parfait pour l'équilibre vitesse/taille)
-        final_df.to_parquet(file_path, index=False, compression='snappy')
+        # Sauvegarde 
+        atomic_parquet_write(final_df, file_path)
 
     duration = (pd.Timestamp.now() - t_start).total_seconds()
     
@@ -620,6 +630,13 @@ def update_stations_history(
     }
 
 
+def dvc_snapshot():
+    # 1) Snapshot de l’état actuel
+    subprocess.run(["dvc", "commit"], check=True)
+    # 2) Push vers DagsHub
+    subprocess.run(["dvc", "push"], check=True)
+    # 3) Nettoyage des anciennes versions
+    subprocess.run(["dvc", "gc", "-w", "-c"], check=True)
 
 
 
@@ -765,4 +782,210 @@ def get_startup_history(info_df, days=14):
 
 
 
+
+
+
+
+
+
+logger = logging.getLogger(__name__)
+
+def prepare_X_for_train(
+    station_id: int,
+    SM_df: pd.DataFrame,
+    context_df: pd.DataFrame,
+    data_path: str = "data/history"
+) -> tuple[pd.DataFrame, dict]:
+    """
+    Prépare le DataFrame d'entraînement pour une station donnée.
+    
+    Étapes :
+        1. Chargement de l'historique station depuis data/history/
+        2. Merge avec context_df pour la météo et les flags calendaires
+        3. Ajout de hour et weekday
+        4. Interpolation linéaire pour combler les gaps (df 10min / context 1h)
+        5. Merge avec SM_df pour les moyennes saisonnières
+        6. Vérification de la complétude de la grille
+    
+    Retourne :
+        df      : DataFrame prêt pour l'entraînement
+        log     : Dictionnaire de logs et métriques
+    """
+    log = {
+        "station_id": station_id,
+        "status": "error",
+        "étapes": {}
+    }
+
+    # ------------------------------------------------------------------
+    # 1. Chargement du fichier historique de la station
+    # ------------------------------------------------------------------
+    file_path = os.path.join(data_path, f"station_{int(station_id)}.parquet")
+    
+    if not os.path.exists(file_path):
+        msg = f"Fichier introuvable : {file_path}"
+        logger.error(f"[Station {station_id}] {msg}")
+        log["message"] = msg
+        return pd.DataFrame(), log
+
+    try:
+        df = pd.read_parquet(file_path)
+        n_raw = len(df)
+        logger.info(f"[Station {station_id}] Fichier chargé : {n_raw} lignes")
+        log["étapes"]["chargement"] = {"lignes_brutes": n_raw}
+    except Exception as e:
+        msg = f"Erreur lecture parquet : {e}"
+        logger.error(f"[Station {station_id}] {msg}")
+        log["message"] = msg
+        return pd.DataFrame(), log
+
+    # Vérification colonne interval
+    if "interval" not in df.columns:
+        msg = "Colonne 'interval' absente du fichier station"
+        logger.error(f"[Station {station_id}] {msg}")
+        log["message"] = msg
+        return pd.DataFrame(), log
+
+    # Forcer le type datetime
+    df["interval"] = pd.to_datetime(df["interval"])
+    df = df.sort_values("interval").reset_index(drop=True)
+
+    # ------------------------------------------------------------------
+    # 2. Merge avec context_df : météo + flags calendaires
+    #    context_df est horaire → chaque heure matche les 6 lignes 10min
+    #    les minutes non-heure-pile auront NaN → interpolées à l'étape 4
+    # ------------------------------------------------------------------
+    cols_context = ["interval", "temp", "humidity", "holiday", "special_day"]
+    
+    cols_manquantes = [c for c in cols_context if c not in context_df.columns]
+    if cols_manquantes:
+        msg = f"Colonnes manquantes dans context_df : {cols_manquantes}"
+        logger.error(f"[Station {station_id}] {msg}")
+        log["message"] = msg
+        return pd.DataFrame(), log
+    
+    try:
+        ctx = context_df[cols_context].copy()
+        ctx["interval"] = pd.to_datetime(ctx["interval"])
+    
+        df = df.merge(ctx, on="interval", how="left")
+    
+        nan_apres_merge = df[["temp", "humidity"]].isna().sum().to_dict()
+        logger.info(f"[Station {station_id}] Merge context_df OK : {len(df)} lignes, NaN météo={nan_apres_merge}")
+        log["étapes"]["merge_context"] = {"lignes": len(df), "NaN_avant_interpolation": nan_apres_merge}
+    
+    except Exception as e:
+        msg = f"Erreur merge context_df : {e}"
+        logger.error(f"[Station {station_id}] {msg}")
+        log["message"] = msg
+        return pd.DataFrame(), log
+
+    # ------------------------------------------------------------------
+    # 3. Ajout de hour et weekday
+    # ------------------------------------------------------------------
+    df["hour"]    = df["interval"].dt.hour
+    df["weekday"] = df["interval"].dt.weekday   # lundi=0 ... dimanche=6
+
+    # ------------------------------------------------------------------
+    # 4. Interpolation linéaire pour combler les gaps météo
+    #    Les lignes non-heure-pile ont NaN après le merge → interpolation
+    # ------------------------------------------------------------------
+    try:
+        # Interpolation linéaire pour les valeurs continues
+        df["temp"]     = df["temp"].interpolate(method="linear", limit_direction="both")
+        df["humidity"] = df["humidity"].interpolate(method="linear", limit_direction="both")
+
+        # Pour holiday et special_day : ffill/bfill (valeurs binaires)
+        df["holiday"]     = df["holiday"].ffill().bfill().astype("int8")
+        df["special_day"] = df["special_day"].ffill().bfill().astype("int8")
+
+        nan_apres_interp = df[["temp", "humidity", "holiday", "special_day"]].isna().sum().to_dict()
+        logger.info(f"[Station {station_id}] Interpolation OK, NaN résiduels={nan_apres_interp}")
+        log["étapes"]["interpolation"] = {"NaN_résiduels": nan_apres_interp}
+
+    except Exception as e:
+        msg = f"Erreur interpolation : {e}"
+        logger.error(f"[Station {station_id}] {msg}")
+        log["message"] = msg
+        return pd.DataFrame(), log
+
+    # ------------------------------------------------------------------
+    # 5. Merge avec SM_df : moyennes saisonnières
+    #    Clés : hour, weekday, holiday, special_day
+    # ------------------------------------------------------------------
+    try:
+        sm_station = SM_df[SM_df["station_id"] == station_id].copy()
+
+        if sm_station.empty:
+            logger.warning(f"[Station {station_id}] Aucune moyenne saisonnière dans SM_df — colonnes SM absentes")
+            log["étapes"]["merge_SM"] = {"statut": "ignoré — SM_df vide pour cette station"}
+        else:
+            # Forcer les types de clés pour éviter mismatch (cf. bug connu)
+            for col in ["hour", "weekday", "holiday", "special_day"]:
+                df[col]          = df[col].astype("int64")
+                sm_station[col]  = sm_station[col].astype("int64")
+
+            df = df.merge(
+                sm_station.drop(columns=["station_id"]),
+                on=["hour", "weekday", "holiday", "special_day"],
+                how="left"
+            )
+            logger.info(f"[Station {station_id}] Merge SM_df OK")
+            log["étapes"]["merge_SM"] = {"statut": "ok"}
+
+    except Exception as e:
+        msg = f"Erreur merge SM_df : {e}"
+        logger.error(f"[Station {station_id}] {msg}")
+        log["message"] = msg
+        return pd.DataFrame(), log
+
+    # ------------------------------------------------------------------
+    # 6. Vérification de complétude
+    #    Les seules colonnes autorisées à avoir des NaN sont les cibles
+    # ------------------------------------------------------------------
+    cols_cibles_autorisees = {"mecha_mean", "mecha_last", "ebike_mean", "ebike_last"}
+    
+    nan_par_col = df.isna().sum()
+    nan_par_col = nan_par_col[nan_par_col > 0]  # Seulement les colonnes avec NaN
+    
+    # Colonnes avec NaN non autorisées
+    cols_nan_inattendus = {
+        col: int(count)
+        for col, count in nan_par_col.items()
+        if col not in cols_cibles_autorisees
+    }
+
+    if cols_nan_inattendus:
+        logger.warning(
+            f"[Station {station_id}] NaN inattendus détectés dans : {cols_nan_inattendus}"
+        )
+    else:
+        logger.info(f"[Station {station_id}] Grille complète — aucun NaN inattendu")
+
+    # NaN dans les colonnes cibles (informatif)
+    nan_cibles = {
+        col: int(nan_par_col[col])
+        for col in cols_cibles_autorisees
+        if col in nan_par_col.index
+    }
+
+    log["étapes"]["validation"] = {
+        "NaN_inattendus": cols_nan_inattendus,
+        "NaN_colonnes_cibles": nan_cibles,
+        "grille_complète": len(cols_nan_inattendus) == 0
+    }
+
+    # ------------------------------------------------------------------
+    # Résumé final
+    # ------------------------------------------------------------------
+    log["status"]          = "success" if len(cols_nan_inattendus) == 0 else "warning"
+    log["lignes_finales"]  = len(df)
+    log["colonnes"]        = list(df.columns)
+
+    logger.info(
+        f"[Station {station_id}] prepare_X_for_train terminé — "
+        f"{len(df)} lignes, statut={log['status']}"
+    )
+
+    return df, log
     

@@ -1,0 +1,188 @@
+./
+├── data
+│   ├── history
+│   ├── raw
+│   │   ├── velib_2025-10-29.parquet
+│   │   ├── velib_2025-10-30.parquet
+│   │   ├── velib_2025-10-31.parquet
+│   │   ├── velib_2025-11-01.parquet
+│   │   ├── velib_2025-11-02.parquet
+│   │   ├── velib_2025-11-03.parquet
+│   │   ├── velib_2025-11-04.parquet
+│   │   ├── velib_2025-11-05.parquet
+│   │   ├── velib_2025-11-06.parquet
+│   │   ├── velib_2025-11-07.parquet
+│   │   ├── velib_2025-11-08.parquet
+│   │   ├── velib_2025-11-09.parquet
+│   │   ├── velib_2025-11-10.parquet
+│   │   ├── velib_2025-11-11.parquet
+│   │   ├── velib_2025-11-12.parquet
+│   │   ├── velib_2025-11-13.parquet
+│   │   ├── velib_2025-11-14.parquet
+│   │   ├── velib_2025-11-15.parquet
+│   │   ├── velib_2025-11-16.parquet
+│   │   ├── velib_2025-11-17.parquet
+│   │   ├── velib_2025-11-18.parquet
+│   │   ├── velib_2025-11-19.parquet
+│   │   ├── velib_2025-11-20.parquet
+│   │   ├── velib_2025-11-21.parquet
+│   │   ├── velib_2025-11-22.parquet
+│   │   ├── velib_2025-11-23.parquet
+│   │   ├── velib_2025-11-24.parquet
+│   │   ├── velib_2025-11-25.parquet
+│   │   ├── velib_2025-11-26.parquet
+│   │   ├── velib_2025-11-27.parquet
+│   │   ├── velib_2025-11-28.parquet
+│   │   ├── velib_2025-11-29.parquet
+│   │   ├── velib_2025-11-30.parquet
+│   │   ├── velib_2025-12-01.parquet
+│   │   ├── velib_2025-12-02.parquet
+│   │   ├── velib_2025-12-03.parquet
+│   │   ├── velib_2025-12-04.parquet
+│   │   ├── velib_2025-12-05.parquet
+│   │   ├── velib_2025-12-06.parquet
+│   │   ├── velib_2025-12-07.parquet
+│   │   ├── velib_2025-12-08.parquet
+│   │   ├── velib_2025-12-09.parquet
+│   │   ├── velib_2025-12-10.parquet
+│   │   ├── velib_2025-12-11.parquet
+│   │   ├── velib_2025-12-12.parquet
+│   │   ├── velib_2025-12-13.parquet
+│   │   ├── velib_2025-12-14.parquet
+│   │   ├── velib_2025-12-15.parquet
+│   │   ├── velib_2025-12-16.parquet
+│   │   ├── velib_2025-12-17.parquet
+│   │   ├── velib_2025-12-18.parquet
+│   │   ├── velib_2025-12-19.parquet
+│   │   ├── velib_2025-12-20.parquet
+│   │   ├── velib_2025-12-21.parquet
+│   │   ├── velib_2025-12-22.parquet
+│   │   ├── velib_2025-12-23.parquet
+│   │   ├── velib_2025-12-24.parquet
+│   │   ├── velib_2025-12-25.parquet
+│   │   ├── velib_2025-12-26.parquet
+│   │   ├── velib_2025-12-27.parquet
+│   │   ├── velib_2025-12-28.parquet
+│   │   ├── velib_2025-12-29.parquet
+│   │   ├── velib_2025-12-30.parquet
+│   │   ├── velib_2025-12-31.parquet
+│   │   ├── velib_2026-01-01.parquet
+│   │   ├── velib_2026-01-02.parquet
+│   │   ├── velib_2026-01-03.parquet
+│   │   ├── velib_2026-01-04.parquet
+│   │   ├── velib_2026-01-05.parquet
+│   │   ├── velib_2026-01-06.parquet
+│   │   ├── velib_2026-01-07.parquet
+│   │   ├── velib_2026-01-08.parquet
+│   │   ├── velib_2026-01-09.parquet
+│   │   ├── velib_2026-01-10.parquet
+│   │   ├── velib_2026-01-11.parquet
+│   │   ├── velib_2026-01-12.parquet
+│   │   ├── velib_2026-01-13.parquet
+│   │   ├── velib_2026-01-14.parquet
+│   │   ├── velib_2026-01-15.parquet
+│   │   ├── velib_2026-01-16.parquet
+│   │   ├── velib_2026-01-17.parquet
+│   │   ├── velib_2026-01-18.parquet
+│   │   ├── velib_2026-01-19.parquet
+│   │   ├── velib_2026-01-20.parquet
+│   │   ├── velib_2026-01-21.parquet
+│   │   ├── velib_2026-01-22.parquet
+│   │   ├── velib_2026-01-23.parquet
+│   │   ├── velib_2026-01-24.parquet
+│   │   ├── velib_2026-01-25.parquet
+│   │   ├── velib_2026-01-26.parquet
+│   │   ├── velib_2026-01-27.parquet
+│   │   ├── velib_2026-01-28.parquet
+│   │   ├── velib_2026-01-29.parquet
+│   │   ├── velib_2026-01-30.parquet
+│   │   ├── velib_2026-01-31.parquet
+│   │   ├── velib_2026-02-01.parquet
+│   │   ├── velib_2026-02-02.parquet
+│   │   ├── velib_2026-02-03.parquet
+│   │   ├── velib_2026-02-04.parquet
+│   │   ├── velib_2026-02-05.parquet
+│   │   ├── velib_2026-02-06.parquet
+│   │   ├── velib_2026-02-07.parquet
+│   │   ├── velib_2026-02-08.parquet
+│   │   ├── velib_2026-02-09.parquet
+│   │   ├── velib_2026-02-10.parquet
+│   │   ├── velib_2026-02-11.parquet
+│   │   ├── velib_2026-02-12.parquet
+│   │   ├── velib_2026-02-13.parquet
+│   │   ├── velib_2026-02-14.parquet
+│   │   ├── velib_2026-02-15.parquet
+│   │   ├── velib_2026-02-16.parquet
+│   │   ├── velib_2026-02-17.parquet
+│   │   ├── velib_2026-02-18.parquet
+│   │   ├── velib_2026-02-19.parquet
+│   │   ├── velib_2026-02-20.parquet
+│   │   ├── velib_2026-02-21.parquet
+│   │   ├── velib_2026-02-22.parquet
+│   │   ├── velib_2026-02-23.parquet
+│   │   ├── velib_2026-02-24.parquet
+│   │   ├── velib_2026-02-25.parquet
+│   │   ├── velib_2026-02-26.parquet
+│   │   ├── velib_2026-02-27.parquet
+│   │   ├── velib_2026-02-28.parquet
+│   │   ├── velib_2026-03-01.parquet
+│   │   ├── velib_2026-03-02.parquet
+│   │   ├── velib_2026-03-03.parquet
+│   │   ├── velib_2026-03-04.parquet
+│   │   ├── velib_2026-03-05.parquet
+│   │   └── velib_2026-03-06.parquet
+│   └── info_df.parquet
+├── src
+│   ├── A
+│   │   ├── Data_collect.py
+│   │   ├── dockerfile
+│   │   └── requirements.txt
+│   ├── B
+│   │   ├── API_B.py
+│   │   └── processing_B.py
+│   └── C
+│       └── processing_C.py
+├── venv
+│   ├── bin
+│   │   ├── activate
+│   │   ├── activate.bat
+│   │   ├── activate.csh
+│   │   ├── activate.fish
+│   │   ├── activate.nu
+│   │   ├── activate.ps1
+│   │   ├── activate_this.py
+│   │   ├── celery
+│   │   ├── deactivate.bat
+│   │   ├── distro
+│   │   ├── dotenv
+│   │   ├── dul-receive-pack
+│   │   ├── dul-upload-pack
+│   │   ├── dulwich
+│   │   ├── dvc
+│   │   ├── dvc-data
+│   │   ├── gto
+│   │   ├── markdown-it
+│   │   ├── normalizer
+│   │   ├── pydoc.bat
+│   │   ├── pygmentize
+│   │   ├── pygrun
+│   │   ├── pysemver
+│   │   ├── python -> /usr/bin/python3
+│   │   ├── python3 -> python
+│   │   ├── python3.12 -> python
+│   │   ├── shortuuid
+│   │   ├── shtab
+│   │   ├── tabulate
+│   │   ├── tqdm
+│   │   └── typer
+│   ├── lib
+│   │   └── python3.12
+│   ├── lib64 -> lib
+│   ├── CACHEDIR.TAG
+│   └── pyvenv.cfg
+├── README.md
+├── dvc.lock
+├── dvc.yaml
+└── requirements.txt
+
+13 directories, 173 files

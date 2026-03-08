@@ -1,0 +1,12 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY Data_collect.py .
+
+RUN mkdir -p /data/raw /data/logs
+
+CMD ["python", "-u", "Data_collect.py"]

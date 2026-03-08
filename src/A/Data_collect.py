@@ -3,14 +3,10 @@ import pandas as pd
 import time
 from datetime import datetime
 import os
-from pathlib import Path
 
-SOURCE_FOLDER = Path("C:/Users/Eric/Documents/MLE/Projet Velib/dispo Velib/")
-OUTPUT_FOLDER = SOURCE_FOLDER / "parquet"
-OUTPUT_FOLDER = OUTPUT_FOLDER / "test"
-#OUTPUT_FOLDER = "/data/raw"
-#LOG_FOLDER = "/data/logs"
-LOG_FOLDER = SOURCE_FOLDER / "logs"
+
+OUTPUT_FOLDER = "/data/raw"
+LOG_FOLDER = "/data/logs"
 
 os.makedirs(OUTPUT_FOLDER, exist_ok=True)
 os.makedirs(LOG_FOLDER, exist_ok=True)
@@ -67,7 +63,7 @@ def save_to_parquet(df, date_heure_str):
     """
     os.makedirs(OUTPUT_FOLDER, exist_ok=True)
     filepath = os.path.join(OUTPUT_FOLDER, f"velib_{date_heure_str}.parquet")
-    df.to_parquet(filepath, index=False)
+    df.to_parquet(filepath, index=False, compression=None)
 
 
 
@@ -294,7 +290,7 @@ while True:
                 hourly_stats["rows_added"] += len(df)
                 hourly_stats["stations_active"].update(df["station_id"].dropna().tolist())
 
-                print(f"{now_str} - {len(changed_rows)} changements enregistrés")
+                # print(f"{now_str} - {len(changed_rows)} changements enregistrés")
 
         time.sleep(60)
 
