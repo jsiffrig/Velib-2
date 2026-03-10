@@ -788,204 +788,189 @@ def get_startup_history(info_df, days=14):
 
 
 
-logger = logging.getLogger(__name__)
 
-def prepare_X_for_train(
-    station_id: int,
-    SM_df: pd.DataFrame,
-    context_df: pd.DataFrame,
-    data_path: str = "data/history"
-) -> tuple[pd.DataFrame, dict]:
+
+def prepare_global_forecast_grid(agg_df, context_df, SM_df, horizon_steps=144):
     """
-    Prépare le DataFrame d'entraînement pour une station donnée.
-    
-    Étapes :
-        1. Chargement de l'historique station depuis data/history/
-        2. Merge avec context_df pour la météo et les flags calendaires
-        3. Ajout de hour et weekday
-        4. Interpolation linéaire pour combler les gaps (df 10min / context 1h)
-        5. Merge avec SM_df pour les moyennes saisonnières
-        6. Vérification de la complétude de la grille
-    
-    Retourne :
-        df      : DataFrame prêt pour l'entraînement
-        log     : Dictionnaire de logs et métriques
+    Crée une grille (Stations x Horizons) avec météo et SM interpolées.
     """
-    log = {
-        "station_id": station_id,
-        "status": "error",
-        "étapes": {}
+    last_ts = agg_df["interval"].max()
+    future_intervals = pd.date_range(start=last_ts + pd.Timedelta(minutes=10), 
+                                     periods=horizon_steps, freq="10min")
+    
+    stations = agg_df["station_id"].unique()
+    grid = pd.MultiIndex.from_product([stations, future_intervals], names=["station_id", "interval"]).to_frame(index=False)
+    
+    # 1. Merge Météo (context_df est à l'heure pile)
+    # On merge sur l'heure pour avoir les points d'appui, puis interpolation linéaire
+    grid["hour_floor"] = grid["interval"].dt.floor("H")
+    grid = grid.merge(context_df, left_on="hour_floor", right_on="interval", how="left", suffixes=('', '_ctx'))
+    
+    # Interpolation globale 
+    for col in ["temp", "humidity"]:
+        grid[col] = grid.groupby("station_id")[col].transform(lambda x: x.interpolate(method="linear", limit_direction="both"))
+    
+    grid["holiday"] = grid["holiday"].ffill().bfill().astype(np.int8)
+    grid["special_day"] = grid["special_day"].ffill().bfill().astype(np.int8)
+
+    # 2. Interpolation SM Vectorisée
+    grid["hour"] = grid["interval"].dt.hour
+    grid["hour_next"] = (grid["hour"] + 1) % 24
+    grid["weekday"] = grid["interval"].dt.weekday
+    grid["frac"] = grid["interval"].dt.minute / 60.0
+    
+    # Double merge avec SM_df (un pour H, un pour H+1)
+    grid = grid.merge(SM_df, on=["station_id", "hour", "weekday", "holiday", "special_day"], how="left")
+    grid = grid.merge(SM_df, left_on=["station_id", "hour_next", "weekday", "holiday", "special_day"], 
+                      right_on=["station_id", "hour", "weekday", "holiday", "special_day"], 
+                      how="left", suffixes=('_h0', '_h1'))
+    
+    for var in ["mecha_mean_SM", "ebike_mean_SM"]:
+        h0, h1 = grid[f"{var}_h0"], grid[f"{var}_h1"]
+        grid[var] = h0 + grid["frac"] * (h1.fillna(h0) - h0)
+        
+    # Features trigono
+    grid["h_sin"] = np.sin(2 * np.pi * grid["interval"].dt.hour / 24)
+    grid["h_cos"] = np.cos(2 * np.pi * grid["interval"].dt.hour / 24)
+    grid["is_WE"] = (grid["weekday"] >= 5).astype(np.int8)
+    # Récupérer le dernier is_OK connu par station
+    last_ok = agg_df.groupby("station_id")["is_OK"].last().to_dict()
+    grid["is_OK"] = grid["station_id"].map(last_ok).fillna(1).astype(np.int8)
+    
+    return grid.drop(columns=["hour_floor", "hour_x", "hour_y", "hour_next", "frac", "interval_ctx"])
+
+
+
+
+
+
+
+
+
+def run_global_inference(agg_df, grid_df, coef_df, y_var="mecha"):
+    """
+    Inférence SARIMAX manuelle ultra-rapide pour toutes les stations.
+    """
+    # 1. Préparation des Matrices de Coefficients
+    # On pivote les coefs pour avoir une ligne par station
+    c_pivot = coef_df[coef_df["variable"] == y_var].set_index("station_id")
+    
+    sm_col = f"{y_var}_mean_SM"
+    exog_cols = ["temp", "humidity", "holiday", "special_day", "h_sin", "h_cos", "is_WE", sm_col, "is_OK"]
+    
+    # On aligne les stations de la grille avec les coefficients
+    stations = agg_df["station_id"].unique()
+    # ... extraction de c_pivot ...
+    c_pivot = c_pivot.reindex(stations)
+    
+    #  On identifie les stations qui n'ont pas de coefficients (NaN après reindex)
+    # On leur donne un AR1 de 1.0 (persistance totale)
+    ar1_vec = c_pivot["ar.L1"].fillna(1.0).values
+    
+    #  Pour les autres coefficients et l'intercept, on remplit par 0.0
+    # car on ne veut pas ajouter de bruit exogène inconnu
+    intercept_vec = c_pivot["const"].fillna(0.0).values
+    beta_mat = c_pivot[exog_cols].fillna(0.0).values
+
+    # 2. Préparation des données d'entrée (Shape: N_stations, Horizon, N_exog)
+    # On reshape la grille pour avoir accès rapide par pas de temps
+    n_stations = len(stations)
+    n_steps = grid_df["interval"].nunique()
+    
+    X_3D = grid_df[exog_cols].values.reshape(n_stations, n_steps, len(exog_cols))
+    
+    # 3. Calcul de la partie exogène (Niveau de base théorique)
+    # (Stations, Steps) = (Stations, Steps, Exog) @ (Stations, Exog, 1) via einsum
+    # C'est l'équivalent de sum(beta_i * X_i) pour chaque station et chaque pas
+    exog_levels = np.einsum('sij,sj->si', X_3D, beta_mat) + intercept_vec[:, np.newaxis]
+
+    # 4. Boucle de Récursion temporelle (144 itérations seulement)
+    preds = np.zeros((n_stations, n_steps))
+    
+    # État initial (T0)
+    y_prev = agg_df.groupby("station_id")[f"{y_var}_mean"].last().reindex(stations).fillna(0).values
+    
+    # Pour exog_prev, on calcule le niveau au dernier intervalle connu (T0)
+    # On simplifie ici en prenant le premier niveau du futur comme approximation ou 
+    # idéalement on passerait les exogènes de T0.
+    exog_prev = exog_levels[:, 0] 
+
+    for t in range(n_steps):
+        exog_now = exog_levels[:, t]
+        # Formule SARIMAX vectorisée sur TOUTES les stations
+        y_hat = exog_now + ar1_vec * (y_prev - exog_prev)
+        
+        preds[:, t] = y_hat
+        y_prev = y_hat
+        exog_prev = exog_now
+
+    # 5. Clipping dynamique (0 à capacité)
+    # On récupère les capacités dans l'ordre des stations traitées
+    capacities = info_df.set_index("station_id")["nb_bornes"].reindex(stations).fillna(50).values
+    preds = np.clip(preds, 0, capacities[:, np.newaxis])
+
+    # 6. Formatage
+    res = grid_df[["station_id", "interval"]].copy()
+    res[f"{y_var}_pred"] = preds.flatten()
+    return res
+
+
+
+
+
+
+
+
+
+
+def get_prediction_decomposition(station_id, y_variable, horizon_index):
+    """
+    Décompose la prédiction à l'horizon 'horizon_index' en contributions élémentaires.
+    """
+    # 1. Récupération des coefficients et données (sous lock idéalement)
+    c_pivot = Coef_df[(Coef_df["station_id"] == station_id) & (Coef_df["variable"] == y_variable)].iloc[0]
+    
+    # On récupère les exogènes pour le trajet jusqu'à l'horizon
+    # (On suppose que grid_df a été généré pour cette station)
+    station_grid = GLOBAL_STATE["grid_df"][GLOBAL_STATE["grid_df"]["station_id"] == station_id].iloc[:horizon_index+1]
+    
+    # Paramètres
+    intercept = float(c_pivot.get("const", 0))
+    ar1 = float(c_pivot.get("ar.L1", 0))
+    exog_cols = ["temp", "humidity", "holiday", "special_day", "h_sin", "h_cos", "is_WE", f"{y_variable}_mean_SM", "is_OK"]
+    
+    # 2. Simulation récursive pour isoler l'AR1 au pas final
+    y_prev = GLOBAL_STATE["agg_df"][GLOBAL_STATE["agg_df"]["station_id"] == station_id][f"{y_variable}_mean"].iloc[-1]
+    
+    # Calcul exog_prev pour T0 (dernier point connu)
+    last_row_obs = GLOBAL_STATE["agg_df"][GLOBAL_STATE["agg_df"]["station_id"] == station_id].iloc[-1]
+    exog_prev = intercept + sum(c_pivot[col] * last_row_obs[col] for col in exog_cols if col in last_row_obs)
+
+    current_y = y_prev
+    current_exog_prev = exog_prev
+    ar_contribution = 0
+
+    # On boucle jusqu'à l'horizon demandé
+    for i in range(horizon_index + 1):
+        row = station_grid.iloc[i]
+        exog_now = intercept + sum(c_pivot[col] * row[col] for col in exog_cols)
+        
+        ar_contribution = ar1 * (current_y - current_exog_prev)
+        current_y = exog_now + ar_contribution
+        current_exog_prev = exog_now
+
+    # 3. Extraction des poids finaux au pas horizon_index
+    final_row = station_grid.iloc[horizon_index]
+    
+    decomposition = {
+        "Base (Constant)": round(intercept, 3),
+        "Météo (Temp/Hum)": round(c_pivot["temp"] * final_row["temp"] + c_pivot["humidity"] * final_row["humidity"], 3),
+        "Calendrier (WE/Férié)": round(c_pivot["is_WE"] * final_row["is_WE"] + c_pivot["holiday"] * final_row["holiday"], 3),
+        "Saisonnalité (SM)": round(c_pivot[f"{y_variable}_mean_SM"] * final_row[f"{y_variable}_mean_SM"], 3),
+        "Cycle Horaire (Sin/Cos)": round(c_pivot["h_sin"] * final_row["h_sin"] + c_pivot["h_cos"] * final_row["h_cos"], 3),
+        "État Station (OK)": round(c_pivot["is_OK"] * final_row["is_OK"], 3),
+        "Inertie (AR1)": round(ar_contribution, 3),
+        "TOTAL_PRED": round(current_y, 2)
     }
-
-    # ------------------------------------------------------------------
-    # 1. Chargement du fichier historique de la station
-    # ------------------------------------------------------------------
-    file_path = os.path.join(data_path, f"station_{int(station_id)}.parquet")
     
-    if not os.path.exists(file_path):
-        msg = f"Fichier introuvable : {file_path}"
-        logger.error(f"[Station {station_id}] {msg}")
-        log["message"] = msg
-        return pd.DataFrame(), log
-
-    try:
-        df = pd.read_parquet(file_path)
-        n_raw = len(df)
-        logger.info(f"[Station {station_id}] Fichier chargé : {n_raw} lignes")
-        log["étapes"]["chargement"] = {"lignes_brutes": n_raw}
-    except Exception as e:
-        msg = f"Erreur lecture parquet : {e}"
-        logger.error(f"[Station {station_id}] {msg}")
-        log["message"] = msg
-        return pd.DataFrame(), log
-
-    # Vérification colonne interval
-    if "interval" not in df.columns:
-        msg = "Colonne 'interval' absente du fichier station"
-        logger.error(f"[Station {station_id}] {msg}")
-        log["message"] = msg
-        return pd.DataFrame(), log
-
-    # Forcer le type datetime
-    df["interval"] = pd.to_datetime(df["interval"])
-    df = df.sort_values("interval").reset_index(drop=True)
-
-    # ------------------------------------------------------------------
-    # 2. Merge avec context_df : météo + flags calendaires
-    #    context_df est horaire → chaque heure matche les 6 lignes 10min
-    #    les minutes non-heure-pile auront NaN → interpolées à l'étape 4
-    # ------------------------------------------------------------------
-    cols_context = ["interval", "temp", "humidity", "holiday", "special_day"]
-    
-    cols_manquantes = [c for c in cols_context if c not in context_df.columns]
-    if cols_manquantes:
-        msg = f"Colonnes manquantes dans context_df : {cols_manquantes}"
-        logger.error(f"[Station {station_id}] {msg}")
-        log["message"] = msg
-        return pd.DataFrame(), log
-    
-    try:
-        ctx = context_df[cols_context].copy()
-        ctx["interval"] = pd.to_datetime(ctx["interval"])
-    
-        df = df.merge(ctx, on="interval", how="left")
-    
-        nan_apres_merge = df[["temp", "humidity"]].isna().sum().to_dict()
-        logger.info(f"[Station {station_id}] Merge context_df OK : {len(df)} lignes, NaN météo={nan_apres_merge}")
-        log["étapes"]["merge_context"] = {"lignes": len(df), "NaN_avant_interpolation": nan_apres_merge}
-    
-    except Exception as e:
-        msg = f"Erreur merge context_df : {e}"
-        logger.error(f"[Station {station_id}] {msg}")
-        log["message"] = msg
-        return pd.DataFrame(), log
-
-    # ------------------------------------------------------------------
-    # 3. Ajout de hour et weekday
-    # ------------------------------------------------------------------
-    df["hour"]    = df["interval"].dt.hour
-    df["weekday"] = df["interval"].dt.weekday   # lundi=0 ... dimanche=6
-
-    # ------------------------------------------------------------------
-    # 4. Interpolation linéaire pour combler les gaps météo
-    #    Les lignes non-heure-pile ont NaN après le merge → interpolation
-    # ------------------------------------------------------------------
-    try:
-        # Interpolation linéaire pour les valeurs continues
-        df["temp"]     = df["temp"].interpolate(method="linear", limit_direction="both")
-        df["humidity"] = df["humidity"].interpolate(method="linear", limit_direction="both")
-
-        # Pour holiday et special_day : ffill/bfill (valeurs binaires)
-        df["holiday"]     = df["holiday"].ffill().bfill().astype("int8")
-        df["special_day"] = df["special_day"].ffill().bfill().astype("int8")
-
-        nan_apres_interp = df[["temp", "humidity", "holiday", "special_day"]].isna().sum().to_dict()
-        logger.info(f"[Station {station_id}] Interpolation OK, NaN résiduels={nan_apres_interp}")
-        log["étapes"]["interpolation"] = {"NaN_résiduels": nan_apres_interp}
-
-    except Exception as e:
-        msg = f"Erreur interpolation : {e}"
-        logger.error(f"[Station {station_id}] {msg}")
-        log["message"] = msg
-        return pd.DataFrame(), log
-
-    # ------------------------------------------------------------------
-    # 5. Merge avec SM_df : moyennes saisonnières
-    #    Clés : hour, weekday, holiday, special_day
-    # ------------------------------------------------------------------
-    try:
-        sm_station = SM_df[SM_df["station_id"] == station_id].copy()
-
-        if sm_station.empty:
-            logger.warning(f"[Station {station_id}] Aucune moyenne saisonnière dans SM_df — colonnes SM absentes")
-            log["étapes"]["merge_SM"] = {"statut": "ignoré — SM_df vide pour cette station"}
-        else:
-            # Forcer les types de clés pour éviter mismatch (cf. bug connu)
-            for col in ["hour", "weekday", "holiday", "special_day"]:
-                df[col]          = df[col].astype("int64")
-                sm_station[col]  = sm_station[col].astype("int64")
-
-            df = df.merge(
-                sm_station.drop(columns=["station_id"]),
-                on=["hour", "weekday", "holiday", "special_day"],
-                how="left"
-            )
-            logger.info(f"[Station {station_id}] Merge SM_df OK")
-            log["étapes"]["merge_SM"] = {"statut": "ok"}
-
-    except Exception as e:
-        msg = f"Erreur merge SM_df : {e}"
-        logger.error(f"[Station {station_id}] {msg}")
-        log["message"] = msg
-        return pd.DataFrame(), log
-
-    # ------------------------------------------------------------------
-    # 6. Vérification de complétude
-    #    Les seules colonnes autorisées à avoir des NaN sont les cibles
-    # ------------------------------------------------------------------
-    cols_cibles_autorisees = {"mecha_mean", "mecha_last", "ebike_mean", "ebike_last"}
-    
-    nan_par_col = df.isna().sum()
-    nan_par_col = nan_par_col[nan_par_col > 0]  # Seulement les colonnes avec NaN
-    
-    # Colonnes avec NaN non autorisées
-    cols_nan_inattendus = {
-        col: int(count)
-        for col, count in nan_par_col.items()
-        if col not in cols_cibles_autorisees
-    }
-
-    if cols_nan_inattendus:
-        logger.warning(
-            f"[Station {station_id}] NaN inattendus détectés dans : {cols_nan_inattendus}"
-        )
-    else:
-        logger.info(f"[Station {station_id}] Grille complète — aucun NaN inattendu")
-
-    # NaN dans les colonnes cibles (informatif)
-    nan_cibles = {
-        col: int(nan_par_col[col])
-        for col in cols_cibles_autorisees
-        if col in nan_par_col.index
-    }
-
-    log["étapes"]["validation"] = {
-        "NaN_inattendus": cols_nan_inattendus,
-        "NaN_colonnes_cibles": nan_cibles,
-        "grille_complète": len(cols_nan_inattendus) == 0
-    }
-
-    # ------------------------------------------------------------------
-    # Résumé final
-    # ------------------------------------------------------------------
-    log["status"]          = "success" if len(cols_nan_inattendus) == 0 else "warning"
-    log["lignes_finales"]  = len(df)
-    log["colonnes"]        = list(df.columns)
-
-    logger.info(
-        f"[Station {station_id}] prepare_X_for_train terminé — "
-        f"{len(df)} lignes, statut={log['status']}"
-    )
-
-    return df, log
-    
+    return decomposition

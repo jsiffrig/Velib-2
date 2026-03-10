@@ -7,21 +7,20 @@ import time
 import threading
 import json
 import uvicorn
-# from fastapi import FastAPI, HTTPException
+from typing import List, Optional
+import gc
+from fastapi import FastAPI, HTTPException
+from processing_B import update_aggregation, get_prediction_decomposition, run_global_inference, \
+                        prepare_global_forecast_grid, get_raw_data_for_catchup, get_startup_history, \
+                        update_stations_history
 
-# Import de tes briques logiques
-# from core_processing import update_aggregation 
 
 # Configuration
-DATA_PATH = "C:/Users/Eric/Documents/MLE/Projet Velib/dispo Velib/parquet/test"
-RAW_DIR = DATA_PATH
-META_DIR = DATA_PATH
-HISTORY_DIR = DATA_PATH +"/history"
-LOG_DIR = DATA_PATH + "/logs"
-#RAW_DIR = "/data/raw"
-#HISTORY_DIR = "/data/history"
-#META_DIR = "/data"
-#LOG_DIR = "/logs/B"
+DATA_PATH = "C:/Users/Eric/Documents/MLE/Projet Velib/dispo Velib/parquet"
+RAW_DIR = "/data/raw"
+HISTORY_DIR = "/data/history"
+META_DIR = "/data/meta"
+LOG_DIR = "/logs/B"
 
 # --- GLOBAL STATE (In-Memory) ---
 GLOBAL_STATE = {
@@ -34,7 +33,7 @@ GLOBAL_STATE = {
 # Un Lock pour éviter les conflits d'écriture sur agg_df
 agg_lock = threading.Lock()
 
-# app = FastAPI(title="Velib Preprocessing Engine")
+app = FastAPI(title="Velib Preprocessing Engine")
 
 # =========================================================
 # INITIALISATION ET CHARGEMENT
@@ -58,8 +57,8 @@ def initial_load():
     logger.info("--- [1/5] Chargement des fichiers Meta ---")
     try:
         GLOBAL_STATE["info_df"] = pd.read_parquet(f"{META_DIR}/info_df.parquet")
-        #GLOBAL_STATE["context_df"] = pd.read_parquet(f"{META_DIR}/context_df.parquet")
-        #GLOBAL_STATE["sm_df"] = pd.read_parquet(f"{META_DIR}/SM_df.parquet")
+        GLOBAL_STATE["context_df"] = pd.read_parquet(f"{META_DIR}/context_df.parquet")
+        GLOBAL_STATE["sm_df"] = pd.read_parquet(f"{META_DIR}/SM_df.parquet")
         logger.info("Referentiels Meta chargés.")
     except Exception as e:
         logger.error(f"Erreur CRITIQUE Meta : {e}")
@@ -224,6 +223,21 @@ def incremental_watcher():
                     for f_name in files_to_mark_as_processed:
                         processed_files.add(f_name)
                         print("processed_file : ",f_name)
+
+                    # mise à jour des pédictions
+                    with agg_lock:
+                        # On prend un "instantané" (snapshot) rapide
+                        agg_snapshot = GLOBAL_STATE["agg_df"].copy()
+                    # 1. Préparer la grille commune (Météo + SM)
+                    grid_global = prepare_global_forecast_grid(agg_snapshot, context_df, SM_df)
+                    
+                    # 2. Lancer les prédictions pour chaque type
+                    p_mecha = run_global_inference(agg_snapshot, grid_global, coef_df, "mecha")
+                    p_ebike = run_global_inference(agg_snapshot, grid_global, coef_df, "ebike")
+                    
+                    # 3. Fusionner et stocker dans pred_df
+                    GLOBAL_STATE["pred_df"] = p_mecha.merge(p_ebike, on=["station_id", "interval"])
+                    
                 except Exception as e:
                     logger.error(f"Erreur critique lors de l'update_aggregation du batch: {e}")
                     # On ne marque rien comme traité, le batch sera retenté au prochain tour.
@@ -280,42 +294,158 @@ def maintenance_loop():
 # =========================================================
 
 #@app.get("/health")
-def health():
-    return {"status": "ok", "ready": GLOBAL_STATE["is_ready"], "agg_rows": len(GLOBAL_STATE["agg_df"])}
-
-#@app.get("/x_df/{station_id}")
-def get_x_df(station_id: int):
+@app.get("/health")
+async def health_check():
     """
-    Construit la matrice de features X_df pour une station.
-    Merge : Agg_df (Passé) + Context_df (Météo Futur) + SM_df (Saisonnalité)
+    Vérifie l'état du moteur de données et la fraîcheur des prédictions.
     """
-    if not GLOBAL_STATE["is_ready"]:
-        raise HTTPException(status_code=503, detail="System initializing")
+    now = datetime.now()
+    
+    # Récupération des métadonnées dans GLOBAL_STATE
+    last_agg = GLOBAL_STATE.get("last_processed_ts")
+    last_pred = GLOBAL_STATE.get("last_prediction_run") # À ajouter lors du run_inference
+    
+    # Calcul du retard (lag)
+    lag_seconds = (now - last_agg).total_seconds() if last_agg else None
+    
+    status = "OK"
+    if lag_seconds is None or lag_seconds > 600: # Plus de 10 min de retard
+        status = "DELAYED"
+    
+    return {
+        "status": status,
+        "server_time": now.isoformat(),
+        "last_data_update": last_agg.isoformat() if last_agg else None,
+        "last_prediction_run": last_pred.isoformat() if last_pred else None,
+        "data_lag_seconds": round(lag_seconds, 1) if lag_seconds else -1,
+        "nb_stations_active": len(GLOBAL_STATE["agg_df"]["station_id"].unique()) if "agg_df" in GLOBAL_STATE else 0
+    }
 
-    # 1. Extraction historique récent (RAM)
-    history = GLOBAL_STATE["agg_df"][GLOBAL_STATE["agg_df"]["station_id"] == station_id]
-    if history.empty:
-        raise HTTPException(status_code=404, detail="Station data not found")
 
-    # 2. Merge avec le contexte (Météo/Calendrier)
-    # On merge sur 'interval'
-    x_df = pd.merge(history, GLOBAL_STATE["context_df"], on="interval", how="left")
+@app.get("/predictions")
+async def get_predictions(
+    station_ids: Optional[List[int]] = Query(None),
+    variable: Optional[str] = Query(None, regex="^(mecha|ebike)$"),
+    horizon_max: Optional[int] = Query(None, description="Horizon max en minutes")
+):
+    """
+    Retourne les prédictions stockées en RAM (GLOBAL_STATE['pred_df']).
+    """
+    # 1. Vérification de la disponibilité des données
+    if "pred_df" not in GLOBAL_STATE or GLOBAL_STATE["pred_df"] is None:
+        raise HTTPException(status_code=503, detail="Prédictions en cours de calcul...")
 
-    # 3. Merge avec les moyennes saisonnières (SM)
-    # Note : SM_df est une table de lookup [hour, weekday, is_holiday, is_special]
-    # On merge sur ces colonnes présentes dans context_df
-    x_df = pd.merge(x_df, GLOBAL_STATE["sm_df"][GLOBAL_STATE["sm_df"]["station_id"] == station_id], 
-                    on=["hour", "weekday", "is_holiday", "is_special"], 
-                    how="left")
+    # On travaille sur une vue locale pour la sécurité
+    df = GLOBAL_STATE["pred_df"]
+    
+    # 2. Filtrage par station_id
+    if station_ids:
+        df = df[df["station_id"].isin(station_ids)]
 
-    # On retourne les records pour le modèle
-    return x_df.to_dict(orient="records")
+    # 3. Filtrage par Horizon (basé sur le temps actuel)
+    if horizon_max:
+        now = pd.Timestamp.now()
+        limit = now + pd.Timedelta(minutes=horizon_max)
+        df = df[df["interval"] <= limit]
+
+    if df.empty:
+        return {}
+
+    # 4. Construction de la réponse optimisée
+    # On pivote pour faciliter la création du JSON imbriqué
+    # Format : Index=[station_id, interval], Colonnes=[mecha_pred, ebike_pred]
+    res_dict = {}
+    
+    # Groupement par station pour construire le JSON
+    for sid, s_df in df.groupby("station_id"):
+        res_dict[int(sid)] = {}
+        
+        # Filtrage de la variable si demandée
+        vars_to_process = [variable] if variable else ["mecha", "ebike"]
+        
+        for v in vars_to_process:
+            col_name = f"{v}_pred"
+            if col_name in s_df.columns:
+                # Création du dictionnaire {ISO_TIMESTAMP: VALUE}
+                res_dict[int(sid)][v] = {
+                    row.interval.isoformat(): round(float(row[col_name]), 2)
+                    for row in s_df.itertuples()
+                }
+
+    return res_dict
+
+
+@app.get("/history")
+async def get_history(
+    station_ids: Optional[List[int]] = Query(None),
+    variable: Optional[str] = Query(None, regex="^(mecha|ebike)$"),
+    max_days: int = Query(7, ge=1, le=14, description="Nombre de jours dans le passé (max 14)")
+):
+    """
+    Retourne l'historique réel stocké en RAM (GLOBAL_STATE['agg_df']).
+    """
+    if "agg_df" not in GLOBAL_STATE or GLOBAL_STATE["agg_df"] is None:
+        raise HTTPException(status_code=503, detail="Historique non chargé.")
+
+    df = GLOBAL_STATE["agg_df"]
+    
+    # 1. Filtrage par Horizon Temporel
+    limit = pd.Timestamp.now() - pd.Timedelta(days=max_days)
+    df = df[df["interval"] >= limit]
+
+    # 2. Filtrage par station_id
+    if station_ids:
+        df = df[df["station_id"].isin(station_ids)]
+
+    if df.empty:
+        return {}
+
+    # 3. Construction du JSON imbriqué (Même format que /predictions)
+    res_dict = {}
+    for sid, s_df in df.groupby("station_id"):
+        res_dict[int(sid)] = {}
+        
+        vars_to_process = [variable] if variable else ["mecha", "ebike"]
+        
+        for v in vars_to_process:
+            col_name = f"{v}_mean" # On utilise la moyenne agrégée (plus propre que last)
+            if col_name in s_df.columns:
+                res_dict[int(sid)][v] = {
+                    row.interval.isoformat(): round(float(row[col_name]), 2)
+                    for row in s_df.itertuples()
+                }
+
+    return res_dict    
+
+
+
+@app.get("/interpret")
+async def interpret_prediction(
+    station_id: int,
+    variable: str = Query(..., regex="^(mecha|ebike)$"),
+    horizon_index: int = Query(0, ge=0, le=143)
+):
+    """
+    Retourne la décomposition en Waterfall d'une prédiction spécifique.
+    """
+    try:
+        data = get_prediction_decomposition(station_id, variable, horizon_index)
+        return {
+            "station_id": station_id,
+            "variable": variable,
+            "horizon_minutes": (horizon_index + 1) * 10,
+            "decomposition": data
+        }
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=f"Données non trouvées ou erreur: {str(e)}")
+
+
 
 # =========================================================
 # LANCEMENT
 # =========================================================
 
-#if __name__ == "__main__":
+if __name__ == "__main__":
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("ContainerB")
 
